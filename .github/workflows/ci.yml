@@ -1,0 +1,88 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.cc }} / build, ABI checks, tests
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Strict build (warnings are errors)
+        run: |
+          $CC -std=c11 -shared -fPIC -DADS_BUILD_DLL -fvisibility=hidden \
+              -Wall -Wextra -Werror -O2 -Iinclude -o libads.so src/*.c -lpthread
+
+      - name: ABI - exported symbols match ads.h, ads.def is current
+        run: |
+          python3 -I tools/abi_tools.py check libads.so
+          python3 -I tools/abi_tools.py check-def
+
+      - name: Tests (fail on non-zero exit OR any [FAIL] line)
+        run: python3 -I tests/run_all.py --cc "$CC" --cflags="-O1 -g"
+
+  sanitizers:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ASan + UBSan
+            cflags: -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+          - name: TSan
+            cflags: -O1 -g -fsanitize=thread
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests under ${{ matrix.name }}
+        run: python3 -I tests/run_all.py --cc gcc --cflags="${{ matrix.cflags }}"
+
+  hello-world:
+    name: two-language Hello World (C <-> Python)
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash examples/run_hello.sh
+
+  benchmark-smoke:
+    name: benchmarks run (numbers are recorded, not asserted)
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash bench/run_bench.sh quick
+      # Shared CI runners are too noisy to gate on latency. The report is
+      # kept so you can compare trends; the real numbers come from running
+      # bench/run_bench.sh on hardware you control.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-report
+          path: bench/results/*.txt
+
+  windows-build:
+    name: Windows (MinGW) build only
+    runs-on: windows-latest
+    continue-on-error: true       # not yet validated on a real Windows runner
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Build ads.dll
+        run: |
+          gcc -std=c11 -shared -DADS_BUILD_DLL -Wall -Wextra -O2 -Iinclude \
+              -o ads.dll src/*.c -lpthread -Wl,--output-def,ads.out.def

@@ -1,0 +1,42 @@
+ADS benchmark report
+date:    2026-12-07T12:08:07Z
+kernel:  Linux 6.18.44-fc-v1300
+cpu:     Intel(R) Xeon(R) Processor @ 2.30GHz
+cpus:    2 online
+abi:     OK: 39 exported symbols match ads.h exactly
+
+== C <-> C round trip, 1 pair, explicit address (Test 1)
+ADS round trip: 1 pair(s) = 2 processes, payload 16 B, wait=yield, 2 online CPU(s)
+  cpu: Intel(R) Xeon(R) Processor @ 2.30GHz
+  samples 20000 (warm-up 1000/pair discarded), failures 0
+  min     1506 ns   p50     2210 ns   p90     2771 ns
+  p99     3563 ns   p99.9  33218 ns   max    89355 ns   mean 2375 ns
+ADS round trip: 1 pair(s) = 2 processes, payload 16 B, wait=spin, 2 online CPU(s)
+  cpu: Intel(R) Xeon(R) Processor @ 2.30GHz
+  samples 20000 (warm-up 1000/pair discarded), failures 0
+  min     1477 ns   p50     3824 ns   p90     8044 ns
+  p99    17695 ns   p99.9  36429 ns   max   123712 ns   mean 4750 ns
+
+== 1000-byte payload (overflow arena)
+ADS round trip: 1 pair(s) = 2 processes, payload 1000 B, wait=yield, 2 online CPU(s)
+  cpu: Intel(R) Xeon(R) Processor @ 2.30GHz
+  samples 20000 (warm-up 1000/pair discarded), failures 0
+  min     1955 ns   p50     2777 ns   p90     3410 ns
+  p99     4297 ns   p99.9  36726 ns   max    90802 ns   mean 2967 ns
+
+== contention: 8 pairs = 16 processes on one region (Test 4)
+ADS round trip: 8 pair(s) = 16 processes, payload 16 B, wait=yield, 2 online CPU(s)
+  cpu: Intel(R) Xeon(R) Processor @ 2.30GHz
+  samples 40000 (warm-up 1000/pair discarded), failures 0
+  min     1552 ns   p50    17398 ns   p90    44416 ns
+  p99    84323 ns   p99.9 141000 ns   max   367561 ns   mean 22656 ns
+
+== Python (ctypes) <-> C
+ADS round trip, Python(ctypes) <-> C pong, payload 16 B, 10000 samples, failures 0
+  min     2563 ns   p50     3153 ns   p90     3949 ns
+  p99     6966 ns   p99.9  28718 ns   max    51551 ns   mean 3423 ns
+
+== threads on one address (spinlock fairness), 3s each
+  threads=2   ops/s=2119597    fairness(min/max wins)=0.7297
+  threads=8   ops/s=4217484    fairness(min/max wins)=0.7156
+  threads=32  ops/s=4969286    fairness(min/max wins)=0.8211
