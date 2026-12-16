@@ -11,6 +11,13 @@
  */
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#define SLEEP_MS(ms) Sleep(ms)
+#else
+#include <unistd.h>
+#define SLEEP_MS(ms) usleep((ms) * 1000)
+#endif
 #include "ads.h"
 #include "../src/ads_internal.h"
 
@@ -31,5 +38,11 @@ int main(int argc, char **argv) {
     ads_region_release(r);
     printf("abi_mismatch_setup: created ADS %lld and corrupted its abi_version, "
            "now exiting WITHOUT calling ADS_Destroy\n", (long long)id);
+    /* argv[2] == "hold": keep this process (and so the region) alive until the runner kills it. Windows
+     * needs this: a named mapping disappears when its last holder exits. */
+    if (argc > 2 && strcmp(argv[2], "hold") == 0) {
+        printf("READY\n"); fflush(stdout);
+        for (;;) SLEEP_MS(100);
+    }
     return 0; /* deliberately no ADS_Destroy -- leave the region for the next process */
 }

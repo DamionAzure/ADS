@@ -22,7 +22,7 @@
  * scan — a real, known, already-considered tradeoff, not an oversight.
  * A segregated/size-classed free list (or any other "make it O(1)"
  * redesign) was deliberately NOT done during a full ADS-core Big-O pass
- * specifically BECAUSE:
+ * (see HANDOFF.md) specifically BECAUSE:
  *   - this is the exception path, not the hot one — most messages fit
  *     inline in 400 bytes and never touch the arena at all;
  *   - this module's whole design philosophy, stated above, is
@@ -51,6 +51,16 @@
 typedef struct { uint64_t size; uint64_t next_offset; } FreeBlockHdr;
 #define ADS_FREE_LIST_END UINT64_MAX
 
+/* Every block is a multiple of the header's alignment, so every block start
+ * (bump offsets are sums of block sizes from 0; the arena base is a page-
+ * aligned mapping) can hold a FreeBlockHdr when it is freed. The same
+ * rounding is applied in alloc and free so a block's size is consistent. */
+#define ADS_ARENA_ALIGN ((uint64_t)_Alignof(FreeBlockHdr))
+static inline uint64_t arena_block_size(uint32_t len) {
+    uint64_t n = len < sizeof(FreeBlockHdr) ? sizeof(FreeBlockHdr) : len;
+    return (n + ADS_ARENA_ALIGN - 1) & ~(ADS_ARENA_ALIGN - 1);   /* len <= 2^32, no overflow */
+}
+
 /* Returns a byte offset into the arena for a block of >= `len` bytes,
  * growing/committing the arena first if needed (subject to the region's
  * allocation mode / cap). Returns -1 on failure (arena full/at cap). */
@@ -59,7 +69,7 @@ typedef struct { uint64_t size; uint64_t next_offset; } FreeBlockHdr;
  * NOT lock internally. Calling them without the lock held is a bug. */
 int64_t ads_arena_alloc(ADSRegion *r, uint32_t len) {
     ADSRegionHeader *h = r->hdr;
-    uint64_t need = len < sizeof(FreeBlockHdr) ? sizeof(FreeBlockHdr) : len;
+    uint64_t need = arena_block_size(len);
 
     /* First-fit scan of the free list — O(n) in the number of free
      * blocks, deliberately. See the file-level comment at the top of
@@ -82,6 +92,7 @@ int64_t ads_arena_alloc(ADSRegion *r, uint32_t len) {
 
     /* No free block big enough — bump-allocate fresh space. */
     uint64_t offset = h->arena_bump;
+    if (offset > UINT64_MAX - need) return -1;   /* offset + need would wrap */
     uint64_t new_bump = offset + need;
 
     if (h->arena_cap != 0 && new_bump > h->arena_cap) {
@@ -96,7 +107,7 @@ int64_t ads_arena_alloc(ADSRegion *r, uint32_t len) {
 
 void ads_arena_free(ADSRegion *r, uint64_t offset, uint32_t len) {
     ADSRegionHeader *h = r->hdr;
-    uint64_t size = len < sizeof(FreeBlockHdr) ? sizeof(FreeBlockHdr) : len;
+    uint64_t size = arena_block_size(len);
 
     FreeBlockHdr *blk = (FreeBlockHdr *)((char *)ads_region_arena_ptr(r) + offset);
     blk->size = size;

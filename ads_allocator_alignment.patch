@@ -1,0 +1,209 @@
+diff -ruN ads_orig/ads/src/ads_allocator.c ads4/ads/src/ads_allocator.c
+--- ads_orig/ads/src/ads_allocator.c	2026-12-08 06:50:38.000000000 +0000
++++ ads4/ads/src/ads_allocator.c	2026-12-12 03:35:51.949047466 +0000
+@@ -51,6 +51,16 @@
+ typedef struct { uint64_t size; uint64_t next_offset; } FreeBlockHdr;
+ #define ADS_FREE_LIST_END UINT64_MAX
+ 
++/* Every block is a multiple of the header's alignment, so every block start
++ * (bump offsets are sums of block sizes from 0; the arena base is a page-
++ * aligned mapping) can hold a FreeBlockHdr when it is freed. The same
++ * rounding is applied in alloc and free so a block's size is consistent. */
++#define ADS_ARENA_ALIGN ((uint64_t)_Alignof(FreeBlockHdr))
++static inline uint64_t arena_block_size(uint32_t len) {
++    uint64_t n = len < sizeof(FreeBlockHdr) ? sizeof(FreeBlockHdr) : len;
++    return (n + ADS_ARENA_ALIGN - 1) & ~(ADS_ARENA_ALIGN - 1);   /* len <= 2^32, no overflow */
++}
++
+ /* Returns a byte offset into the arena for a block of >= `len` bytes,
+  * growing/committing the arena first if needed (subject to the region's
+  * allocation mode / cap). Returns -1 on failure (arena full/at cap). */
+@@ -59,7 +69,7 @@
+  * NOT lock internally. Calling them without the lock held is a bug. */
+ int64_t ads_arena_alloc(ADSRegion *r, uint32_t len) {
+     ADSRegionHeader *h = r->hdr;
+-    uint64_t need = len < sizeof(FreeBlockHdr) ? sizeof(FreeBlockHdr) : len;
++    uint64_t need = arena_block_size(len);
+ 
+     /* First-fit scan of the free list — O(n) in the number of free
+      * blocks, deliberately. See the file-level comment at the top of
+@@ -82,6 +92,7 @@
+ 
+     /* No free block big enough — bump-allocate fresh space. */
+     uint64_t offset = h->arena_bump;
++    if (offset > UINT64_MAX - need) return -1;   /* offset + need would wrap */
+     uint64_t new_bump = offset + need;
+ 
+     if (h->arena_cap != 0 && new_bump > h->arena_cap) {
+@@ -96,7 +107,7 @@
+ 
+ void ads_arena_free(ADSRegion *r, uint64_t offset, uint32_t len) {
+     ADSRegionHeader *h = r->hdr;
+-    uint64_t size = len < sizeof(FreeBlockHdr) ? sizeof(FreeBlockHdr) : len;
++    uint64_t size = arena_block_size(len);
+ 
+     FreeBlockHdr *blk = (FreeBlockHdr *)((char *)ads_region_arena_ptr(r) + offset);
+     blk->size = size;
+--- ads_orig/ads/tests/alloc_align_test.c	1970-01-01 00:00:00.000000000 +0000
++++ ads4/ads/tests/alloc_align_test.c	2026-12-12 03:32:51.817872938 +0000
+@@ -0,0 +1,86 @@
++/* alloc_align_test.c -- every arena block must start at an offset aligned for
++ * the free-list header (8 bytes), for ANY requested length; blocks must never
++ * overlap; freed blocks must be reusable; and the public Send/Receive path
++ * with odd-sized overflow values must round-trip. Run under UBSan to catch
++ * the misaligned header write that ads_arena_free would otherwise do. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdint.h>
++#include "ads.h"
++#include "../src/ads_internal.h"
++static int fails;
++#define CHECK(c, m) do { if (!(c)) { printf("[FAIL] %s\n", m); fails++; } else printf("[OK] %s\n", m); } while (0)
++
++#define N 4096
++static int64_t off[N]; static uint32_t len[N];
++
++int main(void) {
++    const int64_t id = 995020;
++    if (ADS_Create(id, ADS_MODE_DYNAMIC, 0) != ADS_OK) { puts("[FAIL] create"); return 1; }
++    ADSRegion *r = ads_region_acquire(id);
++    ads_lock(r->hdr);
++
++    /* 1. odd sizes: 1,17,401,... every returned offset 8-aligned. */
++    int misaligned = 0, overlap = 0, n = 0;
++    srand(7);
++    for (; n < 2000; n++) {
++        len[n] = (n < 64) ? (uint32_t)(n + 1) : (uint32_t)(1 + rand() % 3001);
++        if (n % 3 == 0) len[n] |= 1;                       /* force odd */
++        off[n] = ads_arena_alloc(r, len[n]);
++        if (off[n] < 0) { printf("[FAIL] alloc failed at %d\n", n); fails++; break; }
++        if (off[n] % _Alignof(uint64_t)) misaligned++;
++        memset((char *)ads_region_arena_ptr(r) + off[n], (int)(n & 0xff), len[n]);
++    }
++    CHECK(misaligned == 0, "every fresh allocation offset is 8-byte aligned (odd lengths)");
++    for (int i = 0; i < n; i++)                             /* contents intact => no overlap */
++        for (uint32_t k = 0; k < len[i]; k++)
++            if (((unsigned char *)ads_region_arena_ptr(r))[off[i] + k] != (unsigned char)(i & 0xff)) { overlap++; break; }
++    CHECK(overlap == 0, "no two blocks overlap (each block kept its own fill)");
++
++    /* 2. free every other block (headers get written at those offsets), churn. */
++    for (int i = 0; i < n; i += 2) ads_arena_free(r, (uint64_t)off[i], len[i]);
++    int reuse_bad = 0, reused = 0;
++    for (int i = 0; i < n; i += 2) {
++        uint32_t l = 1 + (uint32_t)(rand() % 40) * 2 + 1;   /* small odd, fits freed holes */
++        int64_t o = ads_arena_alloc(r, l);
++        if (o < 0) { reuse_bad++; continue; }
++        if (o % _Alignof(uint64_t)) reuse_bad++;
++        reused++;
++        ads_arena_free(r, (uint64_t)o, l);
++    }
++    CHECK(reuse_bad == 0 && reused > 0, "alloc/free churn on odd sizes stays aligned and succeeds");
++
++    /* 3. free list must not corrupt live neighbours */
++    int damaged = 0;
++    for (int i = 1; i < n; i += 2)
++        for (uint32_t k = 0; k < len[i]; k++)
++            if (((unsigned char *)ads_region_arena_ptr(r))[off[i] + k] != (unsigned char)(i & 0xff)) { damaged++; break; }
++    CHECK(damaged == 0, "freeing neighbours never overwrote a live block");
++
++    /* 4. bump overflow must fail cleanly, not wrap. */
++    uint64_t save = r->hdr->arena_bump;
++    r->hdr->arena_bump = UINT64_MAX - 4;
++    int64_t o = ads_arena_alloc(r, 100000);   /* bigger than every free block => bump path */
++    r->hdr->arena_bump = save;
++    CHECK(o == -1, "offset+need overflow returns -1 instead of wrapping");
++
++    ads_unlock(r->hdr);
++    ads_region_release(r);
++
++    /* 5. public path, odd-sized overflow payloads round-trip */
++    int bad = 0;
++    for (int i = 0; i < 300; i++) {
++        uint32_t l = 401 + (uint32_t)(rand() % 2000) * 2 + (uint32_t)(i & 1);   /* mix odd/even */
++        unsigned char *buf = malloc(l);
++        memset(buf, 0x30 + (i & 15), l);
++        int32_t a = ADS_Send(id, 1, 7, 0, 0, "v", "f", "t", "k", buf, l);
++        ADSMessage m;
++        if (a < 0 || ADS_Receive(id, (a >> 8) & 255, a & 255, &m) != ADS_OK) { bad++; free(buf); continue; }
++        if (m.value_len != l || memcmp(m.value, buf, l)) bad++;
++        ADS_FreeMessage(&m); free(buf);
++    }
++    CHECK(bad == 0, "300 odd/even overflow messages round-trip through Send/Receive");
++    ADS_Destroy(id);
++    return fails != 0;
++}
+--- ads_orig/ads/tests/alloc_stress_test.c	1970-01-01 00:00:00.000000000 +0000
++++ ads4/ads/tests/alloc_stress_test.c	2026-12-12 03:34:15.869598402 +0000
+@@ -0,0 +1,71 @@
++/* alloc_stress_test.c -- randomized alloc/free churn with a content model:
++ * every live block holds a unique fill; on free the fill is verified (catches
++ * overlap and free-list header writes into live data). Also walks the free
++ * list and reports fragmentation (free bytes, block count, largest block).
++ * Intended to run under ASan+UBSan. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdint.h>
++#include "ads.h"
++#include "../src/ads_internal.h"
++static int fails;
++#define CHECK(c, m) do { if (!(c)) { printf("[FAIL] %s\n", m); fails++; } else printf("[OK] %s\n", m); } while (0)
++#define SLOTS 2048
++typedef struct { int64_t off; uint32_t len; unsigned char fill; } Blk;
++static Blk live[SLOTS];
++typedef struct { uint64_t size, next; } Hdr;
++
++static void frag(ADSRegion *r, uint64_t *blocks, uint64_t *bytes, uint64_t *largest) {
++    *blocks = *bytes = *largest = 0;
++    for (uint64_t c = r->hdr->arena_free_head; c != UINT64_MAX; ) {
++        Hdr *h = (Hdr *)((char *)ads_region_arena_ptr(r) + c);
++        (*blocks)++; *bytes += h->size; if (h->size > *largest) *largest = h->size;
++        if (*blocks > 10000000) break;                                   /* cycle guard */
++        c = h->next;
++    }
++}
++int main(void) {
++    const int64_t id = 995021;
++    if (ADS_Create(id, ADS_MODE_DYNAMIC, 0) != ADS_OK) { puts("[FAIL] create"); return 1; }
++    ADSRegion *r = ads_region_acquire(id);
++    ads_lock(r->hdr);
++    srand(99);
++    int corrupt = 0, bad_align = 0, alloc_fail = 0; long ops = 0; uint64_t livebytes = 0, peaklive = 0;
++    for (int i = 0; i < SLOTS; i++) live[i].off = -1;
++    for (long it = 0; it < 300000; it++) {
++        int s = rand() % SLOTS; Blk *b = &live[s];
++        if (b->off >= 0) {
++            unsigned char *p = (unsigned char *)ads_region_arena_ptr(r) + b->off;
++            for (uint32_t k = 0; k < b->len; k++) if (p[k] != b->fill) { corrupt++; break; }
++            ads_arena_free(r, (uint64_t)b->off, b->len); livebytes -= b->len; b->off = -1;
++        } else {
++            /* mix: tiny odd, medium, large odd; occasionally power-of-two edge sizes */
++            int k = rand() % 10;
++            uint32_t l = k < 4 ? 1 + rand() % 31 : k < 8 ? 32 + rand() % 600 : 600 + rand() % 5000;
++            if (rand() % 7 == 0) l = (uint32_t)1 << (rand() % 12);
++            if (rand() & 1) l |= 1;
++            int64_t o = ads_arena_alloc(r, l);
++            if (o < 0) { alloc_fail++; continue; }
++            if (o % 8) bad_align++;
++            b->off = o; b->len = l; b->fill = (unsigned char)(1 + (it % 250));
++            memset((char *)ads_region_arena_ptr(r) + o, b->fill, l); livebytes += l; if (livebytes > peaklive) peaklive = livebytes;
++        }
++        ops++;
++    }
++    CHECK(bad_align == 0, "all offsets aligned across 300k mixed odd/even/power-of-two ops");
++    CHECK(corrupt == 0, "no live block was overwritten (overlap or free-header write into live data)");
++    CHECK(alloc_fail == 0, "no allocation failures on an unbounded DYNAMIC arena");
++    uint64_t nb, fb, lg; frag(r, &nb, &fb, &lg);
++    printf("[INFO] after churn: bump=%llu free_blocks=%llu free_bytes=%llu largest_free=%llu (%.1f%% of bump free)\n",
++           (unsigned long long)r->hdr->arena_bump, (unsigned long long)nb, (unsigned long long)fb,
++           (unsigned long long)lg, r->hdr->arena_bump ? 100.0 * fb / r->hdr->arena_bump : 0.0);
++    printf("[INFO] peak live payload=%llu bytes; bump/peak = %.1fx\n", (unsigned long long)peaklive, (double)r->hdr->arena_bump / peaklive);
++    CHECK(nb < 10000000, "free list is acyclic");
++    /* drain everything: every block must come back to the list */
++    for (int i = 0; i < SLOTS; i++) if (live[i].off >= 0) { ads_arena_free(r, (uint64_t)live[i].off, live[i].len); }
++    frag(r, &nb, &fb, &lg);
++    CHECK(fb <= r->hdr->arena_bump, "free bytes never exceed the high-water mark (no double-counting)");
++    ads_unlock(r->hdr); ads_region_release(r); ADS_Destroy(id);
++    return fails != 0;
++}
