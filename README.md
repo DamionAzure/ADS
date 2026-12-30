@@ -113,74 +113,25 @@ no implicit "region 0" anymore, and nothing spawns without an explicit call.
 
 ### Send and receive
 
-```mermaid
-sequenceDiagram
-    participant S as Sender
-    participant R as Shared region
-    participant V as Receiver
-    S->>R: ADS_Send (lock, copy in, unlock)
-    R-->>S: address, or an error
-    V->>R: ADS_Receive (lock, copy out, free slot)
-    R-->>V: message copy, or ADS_ERR_EMPTY
-    V->>V: ADS_FreeMessage
-```
+![Send and receive](docs/diagrams/ads-send-receive.svg)
 
 ### Where a value is stored
 
-```mermaid
-flowchart TD
-    A[ADS_Send] --> B{Value over 398 bytes?}
-    B -- No --> C[Copy into the slot]
-    B -- Yes --> D{Free arena block fits?}
-    D -- Yes --> E[Reuse it]
-    D -- No --> F{Arena can take it?}
-    F -- Yes --> G[Append, growing if needed]
-    F -- No --> H[ADS_ERR_ARENA_FULL]
-    E --> I[Slot holds a reference, POINTER bit set]
-    G --> I
-```
+![Where a value is stored](docs/diagrams/ads-value-storage.svg)
 
 ### Ping and pong
 
-```mermaid
-sequenceDiagram
-    participant A as Process A
-    participant R as Occupied slot
-    participant B as Process B
-    A->>R: ADS_Ping (sets PING)
-    B->>R: ADS_GetState (sees PING)
-    B->>R: ADS_Pong (sets PONG)
-    A->>R: ADS_GetState (sees PONG)
-```
+![Ping and pong](docs/diagrams/ads-ping-pong.svg)
 
 Both flags stay set until the slot is freed, so this works once per message.
 
 ### Auto-addressing and reservations
 
-```mermaid
-flowchart TD
-    A[ADS_Send] --> B{Explicit address?}
-    B -- Yes --> C{Free?}
-    C -- Yes --> D[Use it, even if reserved]
-    C -- No --> E[ADS_ERR_INVALID_ADDR]
-    B -- No --> F{Free address not reserved by another sender?}
-    F -- Yes --> G[Use it]
-    F -- No --> H[ADS_ERR_FULL]
-```
+![Auto-addressing and reservations](docs/diagrams/ads-addressing.svg)
 
 ### Leases and dead processes
 
-```mermaid
-sequenceDiagram
-    participant P as Process
-    participant R as Shared region
-    participant H as Housekeeper
-    P->>R: ADS_Create or ADS_Attach (take a lease)
-    P->>R: any call (renews the lease)
-    Note over P: Process dies without ADS_Destroy
-    H->>R: ADS_SweepDeadAttachments
-    R-->>H: number of stale leases reclaimed
-```
+![Leases and dead processes](docs/diagrams/ads-leases.svg)
 
 ### Housekeeping
 
