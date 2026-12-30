@@ -97,6 +97,99 @@ no implicit "region 0" anymore, and nothing spawns without an explicit call.
 
 ---
 
+## Architecture
+
+### Processes and shared memory
+
+![Processes and shared memory](docs/diagrams/ads-containers.svg)
+
+### Inside libads
+
+![Inside libads](docs/diagrams/ads-components.svg)
+
+### Life of one slot
+
+![Life of one slot](docs/diagrams/ads-slot-states.svg)
+
+### Send and receive
+
+```mermaid
+sequenceDiagram
+    participant S as Sender
+    participant R as Shared region
+    participant V as Receiver
+    S->>R: ADS_Send (lock, copy in, unlock)
+    R-->>S: address, or an error
+    V->>R: ADS_Receive (lock, copy out, free slot)
+    R-->>V: message copy, or ADS_ERR_EMPTY
+    V->>V: ADS_FreeMessage
+```
+
+### Where a value is stored
+
+```mermaid
+flowchart TD
+    A[ADS_Send] --> B{Value over 398 bytes?}
+    B -- No --> C[Copy into the slot]
+    B -- Yes --> D{Free arena block fits?}
+    D -- Yes --> E[Reuse it]
+    D -- No --> F{Arena can take it?}
+    F -- Yes --> G[Append, growing if needed]
+    F -- No --> H[ADS_ERR_ARENA_FULL]
+    E --> I[Slot holds a reference, POINTER bit set]
+    G --> I
+```
+
+### Ping and pong
+
+```mermaid
+sequenceDiagram
+    participant A as Process A
+    participant R as Occupied slot
+    participant B as Process B
+    A->>R: ADS_Ping (sets PING)
+    B->>R: ADS_GetState (sees PING)
+    B->>R: ADS_Pong (sets PONG)
+    A->>R: ADS_GetState (sees PONG)
+```
+
+Both flags stay set until the slot is freed, so this works once per message.
+
+### Auto-addressing and reservations
+
+```mermaid
+flowchart TD
+    A[ADS_Send] --> B{Explicit address?}
+    B -- Yes --> C{Free?}
+    C -- Yes --> D[Use it, even if reserved]
+    C -- No --> E[ADS_ERR_INVALID_ADDR]
+    B -- No --> F{Free address not reserved by another sender?}
+    F -- Yes --> G[Use it]
+    F -- No --> H[ADS_ERR_FULL]
+```
+
+### Leases and dead processes
+
+```mermaid
+sequenceDiagram
+    participant P as Process
+    participant R as Shared region
+    participant H as Housekeeper
+    P->>R: ADS_Create or ADS_Attach (take a lease)
+    P->>R: any call (renews the lease)
+    Note over P: Process dies without ADS_Destroy
+    H->>R: ADS_SweepDeadAttachments
+    R-->>H: number of stale leases reclaimed
+```
+
+### Housekeeping
+
+![Housekeeping](docs/diagrams/ads-housekeeping.svg)
+
+Note: `ADS_CheckTimeouts` only marks slots that are occupied but incomplete, and `ADS_Send` never leaves a slot in that state today.
+
+---
+
 ## Design
 ### 1. State Table
 
@@ -113,20 +206,21 @@ Bit layout:
 | `1000 0000` | `0x80` | OCCUPIED — occupied, clear of any states           |
 | `1100 0000` | `0xC0` | OCCUPIED + COMPLETE                                |
 | `1100 0100` | `0xC4` | OCCUPIED + COMPLETE + PING (1 ping pending)        |
+| `1101 0100` | `0xD4` | OCCUPIED + COMPLETE + PING + PONG (ping answered)   |
 | `1100 0010` | `0xC2` | OCCUPIED + COMPLETE + TIMEOUT                      |
 | `...  ...1` | `+0x01`| CLEAN — sweep me: reclaim to `0x00` once truly done |
 
 ```
-bit7 OCCUPIED   bit6 COMPLETE   bit5 reserved   bit4 reserved
+bit7 OCCUPIED   bit6 COMPLETE   bit5 reserved   bit4 PONG
 bit3 POINTER*   bit2 PING       bit1 TIMEOUT    bit0 CLEAN
 ```
 
 Two rules baked into the Dispatcher: **TIMEOUT always implies
 COMPLETE** (a timed-out request is a completed one, just unhappily), and
 **ERROR is the same bit as TIMEOUT** — `ADS_MarkError` sets exactly what
-`ADS_CheckTimeouts` would have set. Bits 5 and 4 are genuinely unassigned,
-free for whatever the Synchronizer or a future revision needs (a natural
-candidate for bit 5 is a per-address lock, so two hot addresses in the
+`ADS_CheckTimeouts` would have set. Bit 4 is PONG, set by `ADS_Pong` to
+answer a ping. Bit 5 is unassigned (a natural
+candidate for it is a per-address lock, so two hot addresses in the
 same region stop contending on one region-wide spinlock).
 
 `*` **bit3 (POINTER) is this implementation's own addition**, using one of

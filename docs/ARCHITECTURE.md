@@ -71,12 +71,12 @@ form; put the full name in the value if it is needed. `ADS_ShortenKey(name, out)
 One byte per address:
 
 ```
-bit7 OCCUPIED  bit6 COMPLETE  bit5 reserved  bit4 reserved
+bit7 OCCUPIED  bit6 COMPLETE  bit5 reserved  bit4 PONG
 bit3 POINTER   bit2 PING      bit1 TIMEOUT   bit0 CLEAN
 ```
 
 `0x00` free, `0xC0` occupied and complete, `0xC4` plus a pending ping,
-`0xC2` timed out. TIMEOUT always implies COMPLETE; `ADS_MarkError` sets the
+`0xD4` ping answered (`ADS_Pong` sets bit 4), `0xC2` timed out. TIMEOUT always implies COMPLETE; `ADS_MarkError` sets the
 same bit as a timeout. POINTER means the slot's value field holds an
 arena reference instead of data (callers never see this; receive and peek
 resolve it). Bit 5 is reserved for a future per-address lock.
